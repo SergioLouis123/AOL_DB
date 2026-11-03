@@ -1,3 +1,6 @@
+CREATE DATABASE kodes_retail;
+GO
+
 USE kodes_retail;
 GO
 
@@ -5,9 +8,6 @@ DROP TABLE IF EXISTS dbo.Invoice_Detail;
 DROP TABLE IF EXISTS dbo.Invoice;
 DROP TABLE IF EXISTS dbo.Product;
 DROP TABLE IF EXISTS dbo.Customer;
-GO
-
-USE kodes_retail;
 GO
 
 CREATE TABLE dbo.Customer (
@@ -68,8 +68,23 @@ CREATE TABLE dbo.Invoice_Detail (
         ON UPDATE CASCADE,
 
     CONSTRAINT CK_Invoice_Detail_Quantity
-        CHECK (Quantity <> 0)
+        CHECK (Quantity <> 0),
+
+    -- One line per product per invoice
+    -- Repeated scans are combined into a single row at import.
+    CONSTRAINT UQ_Invoice_Detail_Invoice_Stock_Price
+        UNIQUE (InvoiceID, StockCode, UnitPrice)
 );
+GO
+
+-- Indexes on foreign keys and the common date filter
+CREATE INDEX IX_Invoice_CustomerID
+    ON dbo.Invoice (CustomerID);
+CREATE INDEX IX_Invoice_InvoiceDate
+    ON dbo.Invoice (InvoiceDate);
+CREATE INDEX IX_Invoice_Detail_StockCode
+    ON dbo.Invoice_Detail (StockCode);
+-- InvoiceID is already covered by the leading column of the UNIQUE index
 GO
 
 SELECT
@@ -173,13 +188,24 @@ LEFT JOIN dbo.Customer AS c
 WHERE ig.InvoiceDate IS NOT NULL;
 GO
 
+SELECT
+    LTRIM(RTRIM(Invoice)) AS InvoiceID,
+    LTRIM(RTRIM(StockCode)) AS StockCode,
+    COUNT(DISTINCT TRY_CONVERT(DECIMAL(10,2), LTRIM(RTRIM(Price))))
+        AS PriceVariants
+FROM dbo.Staging
+WHERE NULLIF(LTRIM(RTRIM(Invoice)), '') IS NOT NULL
+  AND NULLIF(LTRIM(RTRIM(StockCode)), '') IS NOT NULL
+GROUP BY LTRIM(RTRIM(Invoice)), LTRIM(RTRIM(StockCode))
+HAVING COUNT(DISTINCT TRY_CONVERT(DECIMAL(10,2), LTRIM(RTRIM(Price)))) > 1;
+GO
 
 INSERT INTO dbo.Invoice_Detail
     (InvoiceID, StockCode, Quantity, UnitPrice)
 SELECT
     LTRIM(RTRIM(s.Invoice)),
     LTRIM(RTRIM(s.StockCode)),
-    TRY_CONVERT(INT, LTRIM(RTRIM(s.Quantity))),
+    SUM(TRY_CONVERT(INT, LTRIM(RTRIM(s.Quantity)))),
     TRY_CONVERT(DECIMAL(10,2), LTRIM(RTRIM(s.Price)))
 FROM dbo.Staging AS s
 INNER JOIN dbo.Invoice AS i
@@ -194,92 +220,89 @@ WHERE
     AND TRY_CONVERT(
         DECIMAL(10,2),
         LTRIM(RTRIM(s.Price))
-    ) IS NOT NULL;
+    ) IS NOT NULL
+GROUP BY
+    LTRIM(RTRIM(s.Invoice)),
+    LTRIM(RTRIM(s.StockCode)),
+    TRY_CONVERT(DECIMAL(10,2), LTRIM(RTRIM(s.Price)))
+HAVING SUM(TRY_CONVERT(INT, LTRIM(RTRIM(s.Quantity)))) <> 0;
 GO
 
 SELECT 'Staging' AS TableName, COUNT_BIG(*) AS TotalRows
 FROM dbo.Staging
-
 UNION ALL
-
-SELECT 'Customer', COUNT_BIG(*)
-FROM dbo.Customer
-
+SELECT 'Customer', COUNT_BIG(*) FROM dbo.Customer
 UNION ALL
-
-SELECT 'Product', COUNT_BIG(*)
-FROM dbo.Product
-
+SELECT 'Product', COUNT_BIG(*) FROM dbo.Product
 UNION ALL
-
-SELECT 'Invoice', COUNT_BIG(*)
-FROM dbo.Invoice
-
+SELECT 'Invoice', COUNT_BIG(*) FROM dbo.Invoice
 UNION ALL
-
-SELECT 'Invoice_Detail', COUNT_BIG(*)
-FROM dbo.Invoice_Detail;
+SELECT 'Invoice_Detail', COUNT_BIG(*) FROM dbo.Invoice_Detail;
 GO
 
-SELECT
-    COUNT_BIG(*) AS InvalidInvoiceDates
+SELECT COUNT_BIG(*) AS InvalidInvoiceDates
 FROM dbo.Staging
-WHERE TRY_CONVERT(
-    DATETIME2(0),
-    LTRIM(RTRIM(InvoiceDate)),
-    101
-) IS NULL;
+WHERE TRY_CONVERT(DATETIME2(0), LTRIM(RTRIM(InvoiceDate)), 101) IS NULL;
 GO
 
-SELECT
-    COUNT_BIG(*) AS InvalidCustomerIDs
+SELECT COUNT_BIG(*) AS InvalidCustomerIDs
 FROM dbo.Staging
 WHERE NULLIF(LTRIM(RTRIM(CustomerID)), '') IS NOT NULL
   AND TRY_CONVERT(INT, LTRIM(RTRIM(CustomerID))) IS NULL;
 GO
 
-SELECT
-    COUNT_BIG(*) AS InvalidPrices
+SELECT COUNT_BIG(*) AS InvalidPrices
 FROM dbo.Staging
-WHERE TRY_CONVERT(
-    DECIMAL(10,2),
-    LTRIM(RTRIM(Price))
-) IS NULL;
+WHERE TRY_CONVERT(DECIMAL(10,2), LTRIM(RTRIM(Price))) IS NULL;
 GO
 
-SELECT
-    COUNT_BIG(*) AS InvalidQuantities
+SELECT COUNT_BIG(*) AS InvalidQuantities
 FROM dbo.Staging
 WHERE TRY_CONVERT(INT, LTRIM(RTRIM(Quantity))) IS NULL;
 GO
-
 
 SELECT COUNT_BIG(*) AS RowsNotEligibleForInvoiceDetail
 FROM dbo.Staging AS s
 WHERE
     NULLIF(LTRIM(RTRIM(s.Invoice)), '') IS NULL
     OR NULLIF(LTRIM(RTRIM(s.StockCode)), '') IS NULL
-    OR TRY_CONVERT(
-        DATETIME2(0),
-        LTRIM(RTRIM(s.InvoiceDate)),
-        101
-    ) IS NULL
+    OR TRY_CONVERT(DATETIME2(0), LTRIM(RTRIM(s.InvoiceDate)), 101) IS NULL
     OR TRY_CONVERT(INT, LTRIM(RTRIM(s.Quantity))) IS NULL
     OR TRY_CONVERT(INT, LTRIM(RTRIM(s.Quantity))) = 0
-    OR TRY_CONVERT(
-        DECIMAL(10,2),
-        LTRIM(RTRIM(s.Price))
-    ) IS NULL
+    OR TRY_CONVERT(DECIMAL(10,2), LTRIM(RTRIM(s.Price))) IS NULL
     OR NOT EXISTS (
-        SELECT 1
-        FROM dbo.Invoice AS i
+        SELECT 1 FROM dbo.Invoice AS i
         WHERE i.InvoiceID = LTRIM(RTRIM(s.Invoice))
     )
     OR NOT EXISTS (
-        SELECT 1
-        FROM dbo.Product AS p
+        SELECT 1 FROM dbo.Product AS p
         WHERE p.StockCode = LTRIM(RTRIM(s.StockCode))
     );
+GO
+
+SELECT
+    'Staging (eligible rows)' AS Source,
+    SUM(TRY_CONVERT(BIGINT, LTRIM(RTRIM(s.Quantity)))) AS TotalUnits,
+    SUM(TRY_CONVERT(DECIMAL(18,2), LTRIM(RTRIM(s.Quantity)))
+        * TRY_CONVERT(DECIMAL(18,2), LTRIM(RTRIM(s.Price)))) AS TotalRevenue
+FROM dbo.Staging AS s
+WHERE EXISTS (SELECT 1 FROM dbo.Invoice AS i
+              WHERE i.InvoiceID = LTRIM(RTRIM(s.Invoice)))
+  AND EXISTS (SELECT 1 FROM dbo.Product AS p
+              WHERE p.StockCode = LTRIM(RTRIM(s.StockCode)))
+  AND TRY_CONVERT(INT, LTRIM(RTRIM(s.Quantity))) <> 0
+  AND TRY_CONVERT(DECIMAL(10,2), LTRIM(RTRIM(s.Price))) IS NOT NULL
+UNION ALL
+SELECT
+    'Invoice_Detail',
+    SUM(CAST(Quantity AS BIGINT)),
+    SUM(CAST(Quantity AS DECIMAL(18,2)) * UnitPrice)
+FROM dbo.Invoice_Detail;
+GO
+
+SELECT
+    (SELECT COUNT_BIG(*) FROM dbo.Staging) AS StagingRows,
+    (SELECT COUNT_BIG(*) FROM dbo.Invoice_Detail) AS DetailRows;
 GO
 
 SELECT d.*
@@ -294,3 +317,4 @@ LEFT JOIN dbo.Product AS p
     ON p.StockCode = d.StockCode
 WHERE p.StockCode IS NULL;
 GO
+    
