@@ -1,7 +1,3 @@
-IF DB_ID(N'kodes_retail') IS NULL
-    CREATE DATABASE kodes_retail;
-GO
-
 USE kodes_retail;
 GO
 
